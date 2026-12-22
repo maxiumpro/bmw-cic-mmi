@@ -279,10 +279,21 @@ static C64_NOINLINE void mc_fill_gray(uint8_t *dst_y, uint8_t *dst_uv,
 /*
  * Clause 8.4.2.3.2: Explicit P-slice weighted prediction (in-place on predicted block).
  */
+#ifndef C64AVC_SKIP_IDENTITY_WP
+#define C64AVC_SKIP_IDENTITY_WP 1
+#endif
+
 static C64_NOINLINE void apply_wp_luma(uint8_t *dst, uint32_t stride, int w, int h,
                                        int32_t weight, int32_t offset, int log2_wd)
 {
     int x, y;
+#if C64AVC_SKIP_IDENTITY_WP
+    /* The PPS can enable weighting but leave this reference unchanged.
+     * For weight 2^d and offset 0 the rounding term is smaller than 2^d.
+     * Leave the slice flag and the decoder's row tracking untouched. */
+    if (!offset && (unsigned)log2_wd <= 7u && weight == (1 << log2_wd))
+        return;
+#endif
     if (log2_wd >= 1) {
         int32_t rnd = (int32_t)1 << (log2_wd - 1);
         for (y = 0; y < h; y++) {
@@ -306,6 +317,11 @@ static C64_NOINLINE void apply_wp_chroma_nv12(uint8_t *dst_uv, uint32_t stride, 
                                               int32_t w_cr, int32_t o_cr, int log2_wd)
 {
     int x, y;
+#if C64AVC_SKIP_IDENTITY_WP
+    if (!o_cb && !o_cr && (unsigned)log2_wd <= 7u &&
+        w_cb == (1 << log2_wd) && w_cr == w_cb)
+        return;
+#endif
     if (log2_wd >= 1) {
         int32_t rnd = (int32_t)1 << (log2_wd - 1);
         for (y = 0; y < ch; y++) {

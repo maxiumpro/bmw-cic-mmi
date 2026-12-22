@@ -15,6 +15,7 @@ shim = src.parent / 'shim'
 cc = os.getenv('CC', 'clang')
 windows = os.name == 'nt'
 previous = 'e0040cd0db2b3ee820be44ee5cd8b6c04258d994'
+motion = 'b8040c4ab74c761c34538ff50a16e75a0489e31a'
 
 
 @contextmanager
@@ -39,25 +40,39 @@ def build(tmp, baseline=False, wide=False):
     if wide:
         opts.append('-DRGBOUT_PCI_60K=1')
     if baseline:
-        rev = previous if args.previous else '63fe5dd98dd4b8541e465d3bde2a0494231d7f43'
+        rev = motion if args.motion else previous if args.previous else '63fe5dd98dd4b8541e465d3bde2a0494231d7f43'
         ref = rev+':com/c64avc/shim/rgbout.c'
         (tmp/'rgbout.c').write_bytes(sp.check_output(['git', 'show', ref], cwd=root))
         (tmp/'rgbout.h').write_bytes(sp.check_output(['git', 'show', ref[:-1]+'h'], cwd=root))
         opts += ['-I', tmp]
-        if not args.previous:
+        if args.compare:
             opts.append('-DBASELINE')
     sources = sorted(src.glob('*.c'))
     if baseline:
-        # In both modes the control includes the split-row fix. Only
-        # --previous also has the row reuse introduced in the first round.
-        rev = previous if args.previous else 'fdb6eb2f2f9be51da3f58ccd06d65bf56a0d2fc1'
+        # All controls include the split-row fix. Only --compare predates
+        # the reuse logic. --motion isolates the weight optimization.
+        rev = motion if args.motion else previous if args.previous else 'fdb6eb2f2f9be51da3f58ccd06d65bf56a0d2fc1'
         ref = rev+':com/c64avc/src/c64avc_dec.c'
         (tmp/'c64avc_dec.c').write_bytes(sp.check_output(['git', 'show', ref], cwd=root))
+        # Keep the control free of the identity-weight shortcut too.
+        mc = tmp/'c64avc_mc.c'
+        mc.write_bytes(sp.check_output(['git', 'show', rev+':com/c64avc/src/c64avc_mc.c'], cwd=root))
+        sources[sources.index(src/'c64avc_mc.c')] = mc
     # The host harness includes this file to check its private helpers.
     sources.remove(src/'c64avc_dec.c')
     sp.run([cc, '-O2', '-std=c11', *opts, '-I', src, '-I', shim, '-I', shim/'c64x',
             here/'video_host.c', *sources, shim/'pcim.c', pack, '-o', exe], check=True)
     return exe
+
+
+def test_weights(tmp, sanitize):
+    exe = tmp / ('weights.exe' if windows else 'weights')
+    opts = ['-fuse-ld=lld', '-D_CRT_SECURE_NO_WARNINGS'] if windows else []
+    if sanitize:
+        opts += ['-fsanitize=address', '-fno-omit-frame-pointer']
+    others = sorted(p for p in src.glob('*.c') if p.name != 'c64avc_mc.c')
+    sp.run([cc, '-O2', '-std=c11', *opts, '-I', src, here/'weights.c', *others, '-o', exe], check=True)
+    sp.run([exe], check=True, timeout=60)
 
 
 def test_offer(tmp):
@@ -114,6 +129,7 @@ if __name__ == '__main__':
     comparison = parser.add_mutually_exclusive_group()
     comparison.add_argument('--compare', action='store_true', help='also compile the PR2 rgbout.c from git')
     comparison.add_argument('--previous', action='store_true', help='compare against the earlier 25 fps branch')
+    comparison.add_argument('--motion', action='store_true', help='compare with the pre-weight C64x motion code')
     parser.add_argument('--pci60', action='store_true', help='also run the opt-in 60 KiB host experiment')
     parser.add_argument('--kernels', action='store_true', help='isolate scanner, window advance and descriptor setup')
     parser.add_argument('--asan', action='store_true', help='instrument the desktop video tests with AddressSanitizer')
@@ -125,12 +141,13 @@ if __name__ == '__main__':
     base = 'testsrc2=size=1280x480:rate=25'
     with scratch() as path:
         test_offer(path)
+        test_weights(path, args.asan)
         sp.run([cc, '-std=c11', '-fsyntax-only', '-I', src, '-I', shim, '-I', shim/'c64x',
                 shim/'shim.c', shim/'avcd_c64avc.c'], check=True)
         exe = [build(path)]
         if args.pci60:
             exe.append(build(path, wide=True))
-        if args.compare or args.previous:
+        if args.compare or args.previous or args.motion:
             exe.append(build(path, True))
         if args.kernels:
             for rep in range(args.runs):
