@@ -97,6 +97,18 @@ enum { RGBOUT_OK = 0, RGBOUT_E_HOSTBLOCK = 1, RGBOUT_E_FMT = 2, RGBOUT_E_GEOMETR
 #define RGBOUT_CHUNK_BYTES 40960u
 #endif
 #define RGBOUT_LOG_EVERY   50u
+/* Optional latency experiment. Zero keeps the standard whole-picture
+ * path. A nonzero value is the maximum prefix height in picture rows.
+ * Only already deblocked, converted rows can be sent. */
+#ifndef RGBOUT_EARLY_BAND_ROWS
+#define RGBOUT_EARLY_BAND_ROWS 0
+#endif
+#if RGBOUT_EARLY_BAND_ROWS
+#if RGBOUT_EARLY_BAND_ROWS < 48 || RGBOUT_EARLY_BAND_ROWS > 320 || RGBOUT_EARLY_BAND_ROWS % 16
+#error The early prefix must be a multiple of 16 in the range 48..320
+#endif
+#define RGBOUT_BAND_ACK_MS 17u
+#endif
 /* lag cap (contract: host +0x30 sent, DSP +0x70 decoded, +0x74 skipped) */
 #define RGBOUT_SKIP_BACKLOG 2            /* sent - decoded >= this and the picture could not start now: not converted */
 #define RGBOUT_JOB_WAIT_MS 120u          /* wait for the previous transfer (one job at a time), with nothing else to decode */

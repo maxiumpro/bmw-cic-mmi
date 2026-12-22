@@ -265,6 +265,21 @@ static struct {
     int late;                  /* it outlived its own get-picture call */
 } W;
 
+#if RGBOUT_EARLY_BAND_ROWS
+/* This is not a second PCI queue. R.job and R.job_stage protect the
+ * descriptor list and its source until pcim_job_end, just as for a full
+ * picture. A prefix never publishes a sequence number. Its dirty bits
+ * survive until an ordinary job takes ownership of the complete image. */
+static struct {
+    int armed, inflight, valid, queued, tried, reads, detached;
+    uint32_t guard_seq, guard_bus, guard_time, guard_cfg, guard_session;
+    uint32_t serial, stage, seq, cfg, session, bus, width, fmt, target;
+    uint32_t mask[QW], rows, ticks, accounted_ticks, accounted_rows;
+} Band;
+static void band_try(const rgbout_rows_t *a, uint32_t end);
+static void rows_drop(void);
+#endif
+
 /* the picture that waits is not sent after all. counted: as skipped (decoded, never sent), or as a drop when only the
  * host's ack was in its way; not counted: the caller says what became of it (an error, the pool) */
 static void wait_drop(int counted)
@@ -272,6 +287,9 @@ static void wait_drop(int counted)
     if (!W.on)
         return;
     W.on = 0;
+#if RGBOUT_EARLY_BAND_ROWS
+    Band.queued = 0;
+#endif
     WAIT_EV(0);
     if (!counted)
         return;
@@ -291,6 +309,9 @@ static void all_dirty(void)
     uint32_t b;
     RW.committed = 0;
     RW.cooldown = 0;
+#if RGBOUT_EARLY_BAND_ROWS
+    Band.valid = Band.queued = Band.armed = 0;
+#endif
     wait_drop(1);
     for (b = 0; b < RGBOUT_BUFS; b++)
         map_all(R.pend[b]);
@@ -446,6 +467,36 @@ static int job_collect(void)
     if (!R.job || pcim_job_poll() != PCIM_JOB_ENDED || pcim_job_end(&r) != PCIM_OK)
         return -1;
     R.job = 0;
+#if RGBOUT_EARLY_BAND_ROWS
+    if (Band.detached) {
+        /* The previous mailbox may no longer belong to us. Retire the
+         * hardware job only. Never publish, acknowledge or clear a marker
+         * in an abandoned session. The host may have to park that page. */
+        Band.inflight = Band.detached = 0;
+        Band.accounted_ticks = Band.accounted_rows = 0;
+        return r.err;
+    }
+    if (Band.inflight) {
+        Band.inflight = 0;
+        Band.ticks = r.ticks;
+        /* The marker must return to idle even if this picture is never
+         * fetched. There is still no new done_seq or front buffer here. */
+        write_state0();
+        if (r.err != PCIM_OK) {
+            Band.valid = Band.queued = 0;
+            if (r.err == PCIM_E_CANCELLED)
+                rgbout_stats.cancelled++;
+            else {
+                R.last_err = (uint32_t)pci_err(r.err);
+                R.w_errs++;
+                rgbout_stats.errors++;
+            }
+        }
+        return r.err;
+    }
+    r.ticks += Band.accounted_ticks;
+    Band.accounted_ticks = Band.accounted_rows = 0;
+#endif
     R.pci_us = ht_us(r.ticks);
     if (r.err == PCIM_OK) {
         R.done_seq++;
@@ -488,6 +539,15 @@ static int job_stop(void)
     pcim_job_wait(RGBOUT_JOB_WAIT_MS);
     e = job_collect();
     if (e < 0) {
+#if RGBOUT_EARLY_BAND_ROWS
+        /* Neither a prefix nor a full transfer can be forgotten while
+         * it still owns staging. A new setup must first reap that job. */
+        R.have = R.cfg_valid = 0;
+        Band.detached = 1;
+        Band.accounted_ticks = Band.accounted_rows = 0;
+        rows_drop();
+        all_dirty();
+#endif
         LOG((L, "rgb: transfer does not stop (pcim busy %d timeouts %d)", pcim_stats.busy, pcim_stats.timeouts));
         return -1;
     }
@@ -509,6 +569,19 @@ int rgbout_sei(const uint8_t *nal, uint32_t len)
             LOG((L, "rgb: SEI with our UUID but bad payload (len %d): ignored", len));
         return 1;
     }
+#if RGBOUT_EARLY_BAND_ROWS
+    if (!R.have || session != R.session || mbox != R.mbox) {
+        /* Drain either type of transfer before accepting a new page. */
+        int stopped = job_stop();
+        if (stopped < 0)
+            return 1;
+        if (stopped > 0 && R.have)
+            write_state0();
+        rows_drop();
+        all_dirty();
+        R.cfg_valid = 0;
+    }
+#endif
     if (!R.have || session != R.session) {
         /* the old session's transfer ends here: its state word to its own mailbox */
         if (R.have && job_stop() > 0)
@@ -1441,6 +1514,10 @@ static void stage_abandon(void)
 static void rows_drop(void)
 {
     if (RW.live) {
+#if RGBOUT_EARLY_BAND_ROWS
+        if (!Band.queued)
+            Band.valid = 0;
+#endif
         stage_abandon();
         rgbout_stats.row_drops++;
     }
@@ -1622,6 +1699,9 @@ void rgbout_rows(const rgbout_rows_t *a)
         RW.bad = 1;
         RW.next_y = RW.conv = 0;
         RW.reused = 0;
+#if RGBOUT_EARLY_BAND_ROWS
+        Band.tried = Band.reads = 0;
+#endif
         RW.w = R.geo_w;
         RW.ht = R.geo_ht;
         RW.cfg = R.cfg_seq;
@@ -1694,8 +1774,12 @@ void rgbout_rows(const rgbout_rows_t *a)
             }
             if (RW.bad)
                 rows_drop();
-            else
+            else {
+#if RGBOUT_EARLY_BAND_ROWS
+                band_try(a, y1);
+#endif
                 RW.conv += ht_since(t0);
+            }
         }
         RW.ticks += ht_since(t0);
     }
@@ -1779,6 +1863,119 @@ static uint32_t build(const uint32_t *rows, uint32_t w, uint32_t ht, uint32_t st
     return n;
 }
 
+#if RGBOUT_EARLY_BAND_ROWS
+/* One non-publishing prefix per picture. rows_conv has completed its
+ * QDMA writes before this call. Never read the source row padding or
+ * touch another staging frame, even when a previous job runs late. */
+static void band_try(const rgbout_rows_t *a, uint32_t end)
+{
+    const uint32_t *h = R.hb;
+    uint32_t k, bus, q, bytes, nseg, seq, height, groups, changed = 0;
+    if (Band.tried || Band.reads >= 2 || W.on || !RW.live || !V.open || !R.have_out || !R.cfg_valid ||
+        R.geo_rot || R.qdma_off || !a->io || a->io_bytes < RGBOUT_IO_BYTES ||
+        RW.ht != 480u || RW.w != a->width || (RW.w != 1040u && RW.w != 1280u) ||
+        end < 48u || end + 48u > RW.ht || R.cfg_seq != RW.cfg ||
+        Band.inflight || Band.queued)
+        return;
+    if (R.job)
+        job_collect();
+    /* The successor of a job's target is already known. It is safe to
+     * observe its ACK during that job, never to write there yet. A failed
+     * predecessor cannot satisfy the predicted sequence number. */
+    seq = R.done_seq + (R.job ? 1u : 0u);
+    k = R.job ? (R.job_buf + 1u) % RGBOUT_BUFS : R.next_buf;
+    if (k == R.done_buf || k == R.last_buf)
+        return;
+    if (Band.armed && Band.guard_seq == seq && (R.job || end < RGBOUT_EARLY_BAND_ROWS ||
+        ht_since(Band.guard_time) < RGBOUT_BAND_ACK_MS * HT_PER_MS))
+        return;
+    if (R.job && end < 96u)
+        return;
+    Band.reads++;
+    if (read_host(a->io) || !host_ok(h) || !h[H_ENABLE] || h[H_CFG] != R.cfg_seq ||
+        h[H_FMT] != R.fmt_buf || h[H_FMT] != RW.cv.fmt || h[H_STRIDE] != 2560u ||
+        h[H_W] != 1280u || h[H_H] != 480u || bufs_bad(h, h[H_STRIDE]) ||
+        (h[H_SENT] && (int32_t)(h[H_SENT] - R.decoded) >= RGBOUT_SKIP_BACKLOG)) {
+        Band.tried = 1;
+        Band.armed = 0;
+        return;
+    }
+    if (seq - h[H_ACK] > 1u) {
+        Band.armed = 0;
+        return;
+    }
+    bus = buf_bus(h, k);
+    for (q = 0; q < RGBOUT_BUFS; q++) {
+        uint32_t other = buf_bus(h, q);
+        if (q != k && (bus > other ? bus - other : other - bus) < 2560u * 480u) {
+            Band.armed = 0;
+            Band.tried = 1;
+            return;
+        }
+    }
+    if (!Band.armed || Band.guard_seq != seq || Band.guard_cfg != R.cfg_seq ||
+        Band.guard_session != R.session || Band.guard_bus != bus) {
+        Band.armed = 1;
+        Band.guard_seq = seq;
+        Band.guard_cfg = R.cfg_seq;
+        Band.guard_session = R.session;
+        Band.guard_bus = bus;
+        Band.guard_time = HTIME();
+        return;
+    }
+    /* Match pump's three-buffer rule plus the .15 guard. If seq is N,
+     * k last displayed N-2. ACK >= N-1 was required at both reads. */
+    if (R.job || end < RGBOUT_EARLY_BAND_ROWS ||
+        ht_since(Band.guard_time) < RGBOUT_BAND_ACK_MS * HT_PER_MS)
+        return;
+    Band.tried = 1;
+    /* A late start leaves less decode to hide PCI under. */
+    height = (RW.ht - end) & ~15u;
+    if (height > RGBOUT_EARLY_BAND_ROWS)
+        height = RGBOUT_EARLY_BAND_ROWS;
+    groups = height / 4u;
+    if (V.quads < groups)
+        return;
+    memset(Band.mask, 0, sizeof(Band.mask));
+    for (q = 0; q < groups; q++) {
+        int dirty = strip_set(V.sc, 2u * q) || strip_set(V.sc, 2u * q + 1u);
+        if (dirty)
+            changed++;
+        if (dirty || quad_set(R.pend[k], q))
+            Band.mask[q >> 5] |= 1u << (q & 31u);
+    }
+    if (changed < 12u)
+        return;                         /* don't copy an idle or nearly static screen */
+    nseg = build(Band.mask, RW.w, height, h[H_STRIDE], bus,
+                 SF(V.t), &Band.rows, &bytes);
+    /* Only state=1 and data. No block body or ready marker. */
+    if (nseg <= 3u)
+        return;
+    for (q = 0; q < QW; q++)
+        R.pend[k][q] |= Band.mask[q];
+    blk[BLK_STATE] = 1u;
+    blk_wb();
+    if (pcim_job_start(segs, nseg - 2u)) {
+        blk[BLK_STATE] = 0;
+        blk_wb();
+        return;
+    }
+    R.job = 1;
+    R.job_buf = k;
+    R.job_stage = V.t;
+    Band.inflight = Band.valid = 1;
+    Band.serial = RW.serial;
+    Band.stage = V.t;
+    Band.target = k;
+    Band.seq = R.done_seq;
+    Band.cfg = R.cfg_seq;
+    Band.session = R.session;
+    Band.bus = bus;
+    Band.width = RW.w;
+    Band.fmt = RW.cv.fmt;
+}
+#endif
+
 /* Queue the transfer of the picture that waits: the groups buffer next_buf lacks from staging frame newest, then
  * the DSP block. h: a host block read with no job running.
  * 0, or the pcim error (refused: the picture is lost, its rows stay dirty for the buffer). */
@@ -1788,6 +1985,18 @@ static int start_job(const uint32_t *h)
     int e;
     for (i = 0; i < QW; i++)
         rest[i] = R.pend[k][i];
+#if RGBOUT_EARLY_BAND_ROWS
+    if (Band.valid && Band.queued && !Band.inflight && Band.target == k &&
+        Band.stage == R.newest && Band.seq == R.done_seq && Band.cfg == h[H_CFG] &&
+        Band.session == h[H_SESSION] && Band.bus == bus && Band.width == W.w &&
+        Band.fmt == h[H_FMT] && W.ht == 480u && W.stride == h[H_STRIDE]) {
+        for (i = 0; i < QW; i++)
+            rest[i] &= ~Band.mask[i];
+        Band.accounted_ticks = Band.ticks;
+        Band.accounted_rows = Band.rows;
+    }
+    Band.valid = Band.queued = 0;
+#endif
     nseg = build(rest, W.w, W.ht, W.stride, bus, SF(R.newest), &n_rows, &bytes);
     if (!R.logged_first) {
         R.logged_first = 1;
@@ -1803,6 +2012,10 @@ static int start_job(const uint32_t *h)
     blk_wb();
     e = pcim_job_start(segs, nseg);
     if (e) {
+#if RGBOUT_EARLY_BAND_ROWS
+        Band.accounted_rows = Band.accounted_ticks = 0;
+        Band.armed = 0;
+#endif
         wait_drop(0);
         refuse((uint32_t)pci_err(e));
         return e;
@@ -1811,6 +2024,21 @@ static int start_job(const uint32_t *h)
     R.job_buf = k;
     R.job_stage = R.newest;
     R.job_bytes = bytes;
+#if RGBOUT_EARLY_BAND_ROWS
+    if (Band.accounted_rows) {
+        n_rows += Band.accounted_rows;
+        R.job_bytes += Band.accounted_rows * W.w * RGBOUT_BPP;
+    }
+    /* An ACK for the current front also retires the buffer following k.
+     * It can only be used after this complete job succeeds, a fresh
+     * host read and a full extra refresh interval. */
+    Band.armed = h[H_ACK] == R.done_seq;
+    Band.guard_seq = R.done_seq + 1u;
+    Band.guard_cfg = h[H_CFG];
+    Band.guard_session = h[H_SESSION];
+    Band.guard_bus = buf_bus(h, (k + 1u) % RGBOUT_BUFS);
+    Band.guard_time = HTIME();
+#endif
     R.ycc_job = W.ycc;
     for (i = 0; i < QW; i++) {
         R.job_rows[i] = R.pend[k][i];
@@ -2008,6 +2236,10 @@ int rgbout_picture(const avcd_out_t *o, uint8_t *io, uint32_t io_bytes, uint8_t 
     if (!R.cfg_valid || h[H_CFG] != R.cfg_seq) {
         if (job_stop() > 0)
             write_state0();
+#if RGBOUT_EARLY_BAND_ROWS
+        if (!R.have)
+            return 0;
+#endif
         R.cfg_valid = 1;
         R.cfg_seq = h[H_CFG];
         R.next_buf = 0;
@@ -2171,6 +2403,10 @@ int rgbout_picture(const avcd_out_t *o, uint8_t *io, uint32_t io_bytes, uint8_t 
     stage_refresh(o, &cv, w, ht, q0, quads, io, scr, scr_bytes);
     RT.on = 0;
     chg = stage_commit();
+#if RGBOUT_EARLY_BAND_ROWS
+    if (!W.on)
+        Band.queued = Band.valid && rows && Band.serial == RW.serial && Band.stage == R.newest;
+#endif
     row_committed(rows);
     t_conv = ht_since(t0);
     if (rows)
@@ -2187,6 +2423,10 @@ int rgbout_picture(const avcd_out_t *o, uint8_t *io, uint32_t io_bytes, uint8_t 
          * counts go out with the next write */
         rgbout_stats.same++;
         R.same++;
+#if RGBOUT_EARLY_BAND_ROWS
+        if (!W.on)
+            Band.valid = Band.queued = 0;
+#endif
         if (!R.job)
             write_block();
         if (!W.on) {
@@ -2223,8 +2463,17 @@ int rgbout_picture(const avcd_out_t *o, uint8_t *io, uint32_t io_bytes, uint8_t 
 
 void rgbout_stop(void)
 {
+#if RGBOUT_EARLY_BAND_ROWS
+    int stopped = job_stop();
+    if (stopped > 0 && R.have)
+        write_state0();
+    rows_drop();
+    all_dirty();
+    R.have = R.cfg_valid = 0;
+#else
     RW.committed = RW.cooldown = 0;
     if (R.have && job_stop() > 0)
         write_state0();
     wait_drop(1);
+#endif
 }
