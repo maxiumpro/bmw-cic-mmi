@@ -1339,6 +1339,18 @@ int c64avc_decode_nal(c64avc_dec_t *dec, const uint8_t *nal, uint32_t nal_len,
                 dec->errors++;
                 return C64AVC_ERR_CORRUPT;
             }
+            /* A new slice resets the local dirty bit. If a row straddles
+             * two slices, the earlier part may already have changed.
+             * Include both neighbours, just like the ordinary row path. */
+            if (dec->chg_rows != NULL && sh.first_mb_in_slice % sps->mb_w != 0u) {
+                uint32_t y = sh.first_mb_in_slice / sps->mb_w;
+                if (y < dec->chg_rows_cap)
+                    dec->chg_rows[y] = 1u;
+                if (y > 0u && y - 1u < dec->chg_rows_cap)
+                    dec->chg_rows[y - 1u] = 1u;
+                if (y + 1u < sps->mb_h && y + 1u < dec->chg_rows_cap)
+                    dec->chg_rows[y + 1u] = 1u;
+            }
             dec->cur_slice_id++;
             if (dec->cur_slice_id == 0u) {
                 dec->cur_slice_id = 1u;
