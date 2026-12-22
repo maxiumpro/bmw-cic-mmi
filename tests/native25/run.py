@@ -14,6 +14,7 @@ src = root / 'com/c64avc/src'
 shim = src.parent / 'shim'
 cc = os.getenv('CC', 'clang')
 windows = os.name == 'nt'
+previous = 'e0040cd0db2b3ee820be44ee5cd8b6c04258d994'
 
 
 @contextmanager
@@ -28,22 +29,32 @@ def scratch():
         folder.rmdir()
 
 
-def build(tmp, baseline=False):
-    exe = tmp / (('old' if baseline else 'video') + ('.exe' if windows else ''))
+def build(tmp, baseline=False, wide=False):
+    exe = tmp / (('old' if baseline else 'pci60' if wide else 'video') + ('.exe' if windows else ''))
     pack = tmp / 'pack.c'
     pack.write_text('#include <stdlib.h>\n#ifdef _WIN32\n#define _rotl host_rotl\n#endif\n#include "yuvpack.c"\n')
     opts = ['-fuse-ld=lld', '-D_CRT_SECURE_NO_WARNINGS'] if windows else []
+    if args.asan:
+        opts += ['-fsanitize=address', '-fno-omit-frame-pointer']
+    if wide:
+        opts.append('-DRGBOUT_PCI_60K=1')
     if baseline:
-        ref = '63fe5dd98dd4b8541e465d3bde2a0494231d7f43:com/c64avc/shim/rgbout.c'
+        rev = previous if args.previous else '63fe5dd98dd4b8541e465d3bde2a0494231d7f43'
+        ref = rev+':com/c64avc/shim/rgbout.c'
         (tmp/'rgbout.c').write_bytes(sp.check_output(['git', 'show', ref], cwd=root))
-        opts += ['-I', tmp, '-DBASELINE']
+        (tmp/'rgbout.h').write_bytes(sp.check_output(['git', 'show', ref[:-1]+'h'], cwd=root))
+        opts += ['-I', tmp]
+        if not args.previous:
+            opts.append('-DBASELINE')
     sources = sorted(src.glob('*.c'))
     if baseline:
-        # Before/after isolation. Use the same public split-row fix, but
-        # no new decoder or row-output code in the control executable.
-        ref = 'fdb6eb2f2f9be51da3f58ccd06d65bf56a0d2fc1:com/c64avc/src/c64avc_dec.c'
+        # In both modes the control includes the split-row fix. Only
+        # --previous also has the row reuse introduced in the first round.
+        rev = previous if args.previous else 'fdb6eb2f2f9be51da3f58ccd06d65bf56a0d2fc1'
+        ref = rev+':com/c64avc/src/c64avc_dec.c'
         (tmp/'c64avc_dec.c').write_bytes(sp.check_output(['git', 'show', ref], cwd=root))
-        sources[sources.index(src/'c64avc_dec.c')] = tmp/'c64avc_dec.c'
+    # The host harness includes this file to check its private helpers.
+    sources.remove(src/'c64avc_dec.c')
     sp.run([cc, '-O2', '-std=c11', *opts, '-I', src, '-I', shim, '-I', shim/'c64x',
             here/'video_host.c', *sources, shim/'pcim.c', pack, '-o', exe], check=True)
     return exe
@@ -86,15 +97,26 @@ def clip(tmp, bins, name, width, scene, params, frames=75):
     print(name, flush=True)
     for rep in range(args.runs):
         for exe in bins[::(-1 if rep%2 else 1)]:
+            if rep and exe.stem == 'pci60':
+                continue  # count segments only; desktop DMA has no physical IRQ cost
             print(exe.stem, rep, end=' ', flush=True)
-            sp.run([exe, stream, ref, str(width), str(frames)], check=True)
-    sp.run([bins[0], stream, ref, str(width), str(frames)], check=True,
-           env={**os.environ, 'INTERRUPT_ROWS':'1'})
+            env = {**os.environ, 'MOTION_CHECKS':'1'} if name == 'motion' and rep == 0 else None
+            sp.run([exe, stream, ref, str(width), str(frames)], check=True, env=env)
+    for exe in bins:
+        if exe.stem != 'old':
+            print(exe.stem, 'stress', end=' ', flush=True)
+            sp.run([exe, stream, ref, str(width), str(frames)], check=True,
+                   env={**os.environ, 'INTERRUPT_ROWS':'1'})
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument('--compare', action='store_true', help='also compile the PR2 rgbout.c from git')
+    comparison = parser.add_mutually_exclusive_group()
+    comparison.add_argument('--compare', action='store_true', help='also compile the PR2 rgbout.c from git')
+    comparison.add_argument('--previous', action='store_true', help='compare against the earlier 25 fps branch')
+    parser.add_argument('--pci60', action='store_true', help='also run the opt-in 60 KiB host experiment')
+    parser.add_argument('--kernels', action='store_true', help='isolate scanner, window advance and descriptor setup')
+    parser.add_argument('--asan', action='store_true', help='instrument the desktop video tests with AddressSanitizer')
     parser.add_argument('--runs', type=int, default=1)
     parser.add_argument('--long', action='store_true', help='two 60 second clips (~1.4 GB free required)')
     args = parser.parse_args()
@@ -106,8 +128,16 @@ if __name__ == '__main__':
         sp.run([cc, '-std=c11', '-fsyntax-only', '-I', src, '-I', shim, '-I', shim/'c64x',
                 shim/'shim.c', shim/'avcd_c64avc.c'], check=True)
         exe = [build(path)]
-        if args.compare:
+        if args.pci60:
+            exe.append(build(path, wide=True))
+        if args.compare or args.previous:
             exe.append(build(path, True))
+        if args.kernels:
+            for rep in range(args.runs):
+                for program in exe[::(-1 if rep%2 else 1)]:
+                    print(program.stem, rep, end=' ', flush=True)
+                    sp.run([program, '--kernels'], check=True)
+            raise SystemExit(0)
         clip(path, exe, 'motion', 1280, base, '')
         clip(path, exe, 'dashboard', 1280,
              'color=c=0x202932:s=1280x480:r=25:d=3,drawgrid=w=160:h=120:t=8:c=orange[a];'

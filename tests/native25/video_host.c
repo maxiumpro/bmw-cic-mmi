@@ -4,7 +4,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
-#include "c64avc.h"
+#include "c64avc_internal.h"
+#include "c64avc_dec.c"
 #include "rgbout.c"
 
 #define CHECK(ok) do { if (!(ok)) { fprintf(stderr, "line %d: %s\n", __LINE__, #ok); exit(2); } } while (0)
@@ -19,7 +20,26 @@ static unsigned callbacks, width, interrupted;
 static int interrupt_this;
 static uint8_t changed[RGBOUT_MAX_ROWS/16u];
 static unsigned reused;
-static uint64_t row_ns, frame_ns;
+static uint64_t row_ns, frame_ns, plan_ns, image_bytes, segments;
+static uint64_t now_ns(void);
+#include "motion_checks.h"
+static unsigned reset_scratch, yields;
+static uint64_t samples[1500];
+static int cmp_time(const void *p,const void *q)
+{
+    uint64_t a=*(const uint64_t *)p, b=*(const uint64_t *)q;
+    return (a>b)-(a<b);
+}
+/* The target shares L2 scratch with audio. In stress runs discard the
+ * window periodically so that decoding must resume from the original NAL. */
+static void audio_yield(void *arg, uint32_t y)
+{
+    c64avc_dec_t *d = arg;
+    if (reset_scratch && y % 5u == 2u) {
+        memset(d->scr->bs_buf,0xa5,sizeof(d->scr->bs_buf));
+        yields++;
+    }
+}
 static uint64_t now_ns(void)
 {
     struct timespec ts;
@@ -88,7 +108,12 @@ static void display(const c64avc_frame_t *o, FILE *ff, unsigned frame)
     yuvpack_rows_ref(raw,raw+width*HIGH,width,width,width,HIGH,ref,width*2,
                      yuvpack_xform(1,colour.bt709,1,&fl),0);
     CHECK(!memcmp(ref,SF(R.newest),2*width*HIGH));
+    uint64_t start=now_ns();
     n=build(R.pend[k],width,HIGH,WIDE*2,0x10000000u+k*0x200000u,SF(R.newest),&nr,&bytes);
+    plan_ns+=now_ns()-start;
+    CHECK(n>=3 && bytes==nr*width*2);
+    image_bytes+=bytes;
+    segments+=n-3;
     CHECK(!pcim_job_start(segs,n));
     pcim_host_job_step(n);
     CHECK(!pcim_job_end(&res) && !res.err && res.done==n);
@@ -156,9 +181,20 @@ int main(int argc,char **argv)
 {
     uint32_t n;
     unsigned frames=0;
+    uint64_t picture_ns=0;
     c64avc_cfg_t cfg={state,sizeof state,scratch,sizeof scratch,arena,sizeof arena,0,0,0,0};
     c64avc_dec_t *d=c64avc_init(&cfg);
+    if (argc==2 && !strcmp(argv[1],"--kernels")) {
+        bitstream_checks();
+        plan_checks();
+        measure_kernels();
+        return 0;
+    }
     CHECK(argc==5 && d);
+    if (getenv("MOTION_CHECKS")) {
+        bitstream_checks();
+        plan_checks();
+    }
     test_maps();
 #ifndef BASELINE
     test_guards();
@@ -171,11 +207,13 @@ int main(int argc,char **argv)
     all_dirty(); pcim_host_reset();
     CHECK(!pcim_host_region(R.mbox,box,sizeof box));
     for (unsigned i=0;i<3;i++) CHECK(!pcim_host_region(0x10000000u+i*0x200000u,vram[i],sizeof vram[i]));
-    c64avc_set_callbacks(d,row,d,NULL,NULL);
+    reset_scratch=getenv("INTERRUPT_ROWS")!=NULL;
+    c64avc_set_callbacks(d,row,d,audio_yield,d);
     int prev=-1;
     while (fread(&n,4,1,bit)==1) {
         c64avc_frame_t o={0};
-        CHECK(n && n<=sizeof nal && fread(nal,1,n,bit)==n);
+        CHECK(n && n<=sizeof nal-4 && fread(nal+4,1,n,bit)==n);
+        nal[0]=nal[1]=nal[2]=0; nal[3]=1;
         alternate=(frames%5==2 || frames%5==3);
         interrupt_this=getenv("INTERRUPT_ROWS") && frames%11==1 && frames+1<(unsigned)atoi(argv[4]);
         if (getenv("INTERRUPT_ROWS")) {
@@ -187,9 +225,13 @@ int main(int argc,char **argv)
         c64avc_prepare_reuse(d,rgbout_track_rows()?changed:NULL,sizeof changed,prev);
 #endif
         uint64_t start = now_ns();
-        CHECK(!c64avc_decode_nal(d,nal,n,frames,&o));
-        frame_ns += now_ns()-start;
+        CHECK(!c64avc_decode_annexb(d,nal,n+4,frames,&o));
+        picture_ns += now_ns()-start;
         if (!o.valid) continue;
+        CHECK(frames < sizeof(samples)/sizeof(samples[0]));
+        samples[frames]=picture_ns;
+        frame_ns += picture_ns;
+        picture_ns=0;
 #ifndef BASELINE
         prev=o.dpb_slot;
 #endif
@@ -205,8 +247,12 @@ int main(int argc,char **argv)
         display(&o,ff,frames++);
     }
     CHECK(frames==(unsigned)atoi(argv[4]) && fgetc(ff)==EOF && callbacks==30*frames);
-    printf("%u frames, %u callbacks, %u abandoned, %u rows reused, rows %.2f us/frame, decode+rows %.2f us/frame\n",
-           frames,callbacks,interrupted,reused,row_ns/(1000.*frames),frame_ns/(1000.*frames));
+    qsort(samples,frames,sizeof(samples[0]),cmp_time);
+    printf("%u frames, %u callbacks, %u abandoned, %u rows reused, rows %.2f us/frame, decode+rows %.2f us/frame"
+           ", plan %.2f ns, %llu segments, %llu bytes, %u scratch resets, p95 %.2f us\n",
+           frames,callbacks,interrupted,reused,row_ns/(1000.*frames),frame_ns/(1000.*frames),
+           plan_ns/(double)(frames-interrupted),(unsigned long long)segments,(unsigned long long)image_bytes,yields,
+           samples[(frames*95+99)/100-1]/1000.);
     fclose(bit); fclose(ff);
     return 0;
 }

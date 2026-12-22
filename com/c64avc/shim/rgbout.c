@@ -18,7 +18,7 @@
  *      if no job runs); else the picture is the one that waits now (W; one that waited before is replaced: "latest
  *      wins", counted skipped);
  *   6. pump: no job runs (one at a time) and the host acked the picture before the last done (ack >= done_seq - 1)
- *      -> the job starts: state = 1, the target buffer's dirty rows in <= 40 KB segments from frame newest, the DSP
+ *      -> the job starts: state = 1, the target buffer's dirty rows in bounded segments from frame newest, the DSP
  *      block +0x48..+0x7f, then +0x40..+0x47 (magic, done_seq). Else the picture waits: get-picture returns at once
  *      if the host has sent more to decode (the next get-picture or rgbout_pump starts it), and waits for the job
  *      and the ack itself only when it has not (RGBOUT_JOB_WAIT_MS, RGBOUT_ACK_WAIT_MS, then given up);
@@ -1725,19 +1725,41 @@ void rgbout_row_end(const avcd_out_t *o, uint32_t serial, int good)
 
 /* the segments of the job for the rows of map rows (quads; staging frame st holds them: stage_commit): state = 1,
  * the rows, the block body, magic + done_seq. Returns the segment count; rows and bytes out. */
+#if RGBOUT_BPP != 2u || RGBOUT_CHUNK_BYTES > PCIM_MAX_BYTES || RGBOUT_CHUNK_BYTES % 2560u || (2560u * 480u) % RGBOUT_CHUNK_BYTES
+#error The native PCI shortcut requires complete rows and a whole number of bounded segments
+#endif
 static uint32_t build(const uint32_t *rows, uint32_t w, uint32_t ht, uint32_t stride, uint32_t bus,
                       const uint8_t *st, uint32_t *n_rows, uint32_t *bytes)
 {
-    uint32_t row_bytes = w * RGBOUT_BPP, quads = (ht + 3u) / 4u, q = 0, n = 0, per, y0, y1, y;
+    uint32_t row_bytes = w * RGBOUT_BPP, quads = (ht + 3u) / 4u, q = 0, n = 0, per = 1u, y0, y1, y;
     int contiguous = stride == row_bytes;
-    per = RGBOUT_CHUNK_BYTES / row_bytes;
-    if (per < 1u)
-        per = 1u;
     *n_rows = *bytes = 0;
     segs[n].dsp = blk + BLK_STATE;
     segs[n].bus = R.mbox + MB_DSP + 4u * D_STATE;
     segs[n++].n = 4u;
-    while (next_run(rows, quads, ht, &q, &y0, &y1)) {
+    /* Dense video: 120 groups. Test the four words instead of walking
+     * every bit. A 1040-wide phone picture still advances by the panel
+     * pitch on the bus, never writing the unused 480 bytes of a row. */
+    if (ht == 480u && stride == 2560u && (w == 1280u || w == 1040u) &&
+        (rows[0] & rows[1] & rows[2]) == 0xffffffffu &&
+        (rows[3] & 0xffffffu) == 0xffffffu) {
+        uint32_t step = contiguous ? RGBOUT_CHUNK_BYTES : 2080u;
+        uint32_t hop = contiguous ? RGBOUT_CHUNK_BYTES : 2560u;
+        uint32_t off, size = row_bytes * ht;
+        *n_rows = ht;
+        for (off = 0; off < size; off += step) {
+            segs[n].dsp = st + off;
+            segs[n].bus = bus;
+            segs[n++].n = step;
+            bus += hop;
+        }
+        q = quads;
+    } else {
+        per = contiguous ? RGBOUT_CHUNK_BYTES / row_bytes : 1u;
+        if (per < 1u)
+            per = 1u;
+    }
+    while (q < quads && next_run(rows, quads, ht, &q, &y0, &y1)) {
         for (y = y0; y < y1;) {
             uint32_t r = contiguous ? (y1 - y < per ? y1 - y : per) : 1u;
             segs[n].dsp = st + y * row_bytes;
@@ -1770,7 +1792,7 @@ static int start_job(const uint32_t *h)
     if (!R.logged_first) {
         R.logged_first = 1;
         LOG((L, "rgb: first picture %dx%d -> buf %d 0x%x, %s, staging 0x%x", W.w, W.ht, k, bus,
-             W.stride == W.w * RGBOUT_BPP ? "40 KB segments" : "one segment per row",
+             W.stride == W.w * RGBOUT_BPP ? "contiguous segments" : "one segment per row",
              (uint32_t)(uintptr_t)SF(R.newest)));
     }
     if (h[H_ACK] != R.done_seq)

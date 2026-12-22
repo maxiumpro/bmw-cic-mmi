@@ -88,7 +88,14 @@ enum { RGBOUT_OK = 0, RGBOUT_E_HOSTBLOCK = 1, RGBOUT_E_FMT = 2, RGBOUT_E_GEOMETR
 #define RGBOUT_STAGE_FRAME (1280u * 480u * 2u)
 #define RGBOUT_STAGE_BYTES (RGBOUT_STAGE_FRAME * RGBOUT_STAGES)
 #define RGBOUT_MAX_ROWS    1024u         /* picture rows the dirty maps cover (and the segment list) */
-#define RGBOUT_CHUNK_BYTES 40960u        /* bytes per job segment: 16 rows of 1280 (~1 ms at 40 MB/s) */
+/* Default: 16 native rows. The optional bench profile keeps the byte
+ * count but holds the shared PCI master up to 50% longer per segment.
+ * Verify IPC/audio deadlines on hardware before considering that profile. */
+#if defined(RGBOUT_PCI_60K) && RGBOUT_PCI_60K
+#define RGBOUT_CHUNK_BYTES 61440u
+#else
+#define RGBOUT_CHUNK_BYTES 40960u
+#endif
 #define RGBOUT_LOG_EVERY   50u
 /* lag cap (contract: host +0x30 sent, DSP +0x70 decoded, +0x74 skipped) */
 #define RGBOUT_SKIP_BACKLOG 2            /* sent - decoded >= this and the picture could not start now: not converted */

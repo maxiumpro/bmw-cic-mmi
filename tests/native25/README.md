@@ -1,5 +1,51 @@
 # Native 25 fps experiment
 
+## Continuous motion and PCI follow-up
+
+The comparison for this round uses e0040cd as the control. Both builds
+receive the same Annex B units and register a row-end yield callback as
+the CIC adapter does. This replaces an earlier direct-NAL desktop test
+that bypassed the start-code scanner and did not track the refill base.
+Do not compare wall times across those two harnesses.
+
+* The decoder checks eight bytes for zero candidates and keeps a scalar
+  tail. If the input window and RBSP have equal lengths there was no
+  emulation-prevention byte to remove. The new position can be advanced
+  directly, recovering the zero suffix from the original input even after
+  the shared L2 window has been overwritten. Other windows still use the
+  existing byte-accurate scan.
+* At full width the decoder batches contiguous bottom edges into two L2
+  copies. The smaller width still copies each line independently. No
+  decoder layout or assembly offsets change.
+* The dense PCI path checks four mask words for 120 groups. At the
+  default 40 KiB it builds the same 30 full-width data transfers. The
+  optional RGBOUT_PCI_60K=1 experiment builds 20. Both keep the three
+  control descriptors and publish the ready marker last. Both use 480
+  data transfers for 1040 active pixels in a 1280-wide surface. The test
+  profile can increase the time another PCI client waits for one segment.
+  Keep the default until actual bus and audio deadlines are measured.
+
+Run the end-to-end host comparison and the separate helper measurements
+from this branch with the previous commit available locally.
+
+```sh
+python tests/native25/run.py --previous --pci60 --long --runs 4
+python tests/native25/run.py --previous --pci60 --kernels --runs 7
+python tests/native25/run.py --pci60 --asan
+```
+
+The optional profile runs once per clip to check the payload and count
+segments. The fake bus cannot price interrupts. The helper test measures
+a 32 KiB prefix scan, a 6,000-byte window advance without escapes, and
+the two full-frame descriptor plans. It also exercises escaped windows,
+short buffers, partial row maps and simulated cancellation and abort before
+each transfer. Ordinary stress runs overwrite bitstream scratch every
+fifth row callback. A lower helper time alone does not predict frame rate.
+The optional sanitizer run needs the Clang AddressSanitizer runtime on
+the executable search path. Exclude instrumented runs from timing data.
+
+## First-round row reuse
+
 The branch keeps the 1280 × 480 CarPlay view and the existing 2560-byte output pitch.
 AirPlay keeps the upstream aspect ratio negotiation. A landscape phone can send
 1040 × 480 into that surface. The test treats the unused bytes as protected padding.

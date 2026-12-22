@@ -847,6 +847,19 @@ static void dec_bs_advance_base(dec_bs_stream_t *bs, uint32_t rbsp_skip)
     uint32_t i = bs->base_nal_pos;
     uint32_t zeros = bs->base_zeros;
 
+    /* Equal input and output lengths prove this window removed no EPB.
+     * The caller may just have yielded its L2 scratch to audio. Recover
+     * the trailing zero count from the original NAL, never from bs->buf. */
+    if (i <= bs->nal_pos && bs->nal_pos <= nal_len &&
+        bs->nal_pos - i == bs->len && rbsp_skip <= bs->len) {
+        uint32_t end = i + rbsp_skip, p = end;
+        while (p > i && !nal[p - 1u])
+            p--;
+        bs->base_zeros = (end - p) + (p == i ? zeros : 0u);
+        bs->base_nal_pos = end;
+        return;
+    }
+
     while (rbsp_skip >= 4u && i + 4u <= nal_len) {
         uint32_t w;
 #ifdef _TMS320C6X
@@ -951,9 +964,11 @@ static int dec_finish_mb_row(c64avc_dec_t *dec, const c64avc_sps_t *sps, uint32_
     uint8_t *right_uv = scr->ref_buf[0] + 1600u;   /* 10 * 32 = 320 B (1600..1919) */
     uint32_t r;
 
-    /* 1. Save un-deblocked bottom row for row (mb_y + 1) intra prediction (L2 -> L2) */
-    dec_copy_l2_aligned16(dec->intra_top_y, scr->row_y[15], width_px);
-    dec_copy_l2_aligned16(dec->intra_top_uv, scr->row_uv[7], width_px);
+    /* 1. Only the next MB row uses the unfiltered bottom edge. */
+    if (mb_y + 1u < mb_h) {
+        dec_copy_l2_aligned16(dec->intra_top_y, scr->row_y[15], width_px);
+        dec_copy_l2_aligned16(dec->intra_top_uv, scr->row_uv[7], width_px);
+    }
 
     /* 2. Deblock MB row mb_y in-place in L2 SRAM (reads row mb_y - 1 metadata from dec->top_mb) */
     c64avc_deblock_mb_row(dec, mb_y);
@@ -989,7 +1004,8 @@ static int dec_finish_mb_row(c64avc_dec_t *dec, const c64avc_sps_t *sps, uint32_
         dec_fill32_w(left_uv  + r * 32u, lw);
         dec_fill32_w(right_uv + r * 32u, rw);
     }
-    dec_copy_l2_aligned16(dec->top_mb, scr->next_top, mb_w * (uint32_t)sizeof(c64avc_mb_nb_t));
+    if (mb_y + 1u < mb_h)
+        dec_copy_l2_aligned16(dec->top_mb, scr->next_top, mb_w * (uint32_t)sizeof(c64avc_mb_nb_t));
 
     /* Ensure dbk_top QDMA finished before overwriting dbk_top_y/uv below */
     if (n_top > 0u) {
@@ -1003,7 +1019,12 @@ static int dec_finish_mb_row(c64avc_dec_t *dec, const c64avc_sps_t *sps, uint32_
                         scr->row_uv[0], C64AVC_MAX_WIDTH, width_px, n_cur >> 1);
 
     /* 7. Preserve bottom 4 Y / 2 UV rows in L2STATE (7,680 B) while EDMA flushes row_y/uv */
-    if (mb_y + 1u < mb_h) {
+    if (mb_y + 1u < mb_h && width_px == C64AVC_MAX_WIDTH) {
+        /* Full width has no per-row gaps. Two C64x copies instead of six,
+         * each confined to one plane and below 1K doubleword transfers. */
+        dec_copy_l2_aligned16(dec->dbk_top_y, &scr->row_y[12], sizeof(dec->dbk_top_y));
+        dec_copy_l2_aligned16(dec->dbk_top_uv, &scr->row_uv[6], sizeof(dec->dbk_top_uv));
+    } else if (mb_y + 1u < mb_h) {
         for (r = 0u; r < 4u; r++) {
             dec_copy_l2_aligned16(dec->dbk_top_y[r], scr->row_y[12u + r], width_px);
         }
@@ -1470,15 +1491,39 @@ int c64avc_decode_nal(c64avc_dec_t *dec, const uint8_t *nal, uint32_t nal_len,
     return C64AVC_OK;
 }
 
+/* Test eight possible prefix starts at once. A prefix straddling the
+ * block still has its first zero inside the block. No speculative tail
+ * loads past the supplied NAL. LDNW and CMPEQ4 on the plain C64x. */
+static int no_zero8(const uint8_t *p)
+{
+#ifdef _TMS320C6X
+    uint32_t a = _mem4_const(p), b = _mem4_const(p + 4u);
+    return (_cmpeq4((int)a, 0) | _cmpeq4((int)b, 0)) == 0;
+#else
+    uint32_t a, b;
+    memcpy(&a, p, 4u);
+    memcpy(&b, p + 4u, 4u);
+    return ((((a - 0x01010101u) & ~a) | ((b - 0x01010101u) & ~b)) & 0x80808080u) == 0;
+#endif
+}
+
 /* Locate next Annex-B 3-byte start code 00 00 01 at or after pos. Returns len if not found. */
 static uint32_t find_start_code(const uint8_t *buf, uint32_t len, uint32_t pos)
 {
     uint32_t i = pos;
-    while (i + 2u < len) {
-        if (buf[i] == 0u && buf[i + 1u] == 0u && buf[i + 2u] == 1u) {
-            return i;
+    if (i >= len)
+        return len;
+    while (len - i >= 3u) {
+        uint8_t last;
+        if (len - i >= 8u && no_zero8(buf + i)) {
+            i += 8u;
+            continue;
         }
-        i++;
+        last = buf[i + 2u];
+        if (last == 1u && !buf[i] && !buf[i + 1u])
+            return i;
+        /* A nonzero third byte cannot be either zero of a later prefix. */
+        i += last ? 3u : 1u;
     }
     return len;
 }
