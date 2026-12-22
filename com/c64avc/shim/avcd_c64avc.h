@@ -25,6 +25,8 @@ typedef void (*avcd_c64avc_row_fn)(void *user, uint32_t serial, uint32_t y_start
                                    const uint8_t *y_cur, const uint8_t *uv_cur, uint32_t n_cur, uint32_t stride);
 /* fn = 0: none (the default) */
 void avcd_c64avc_set_row_fn(avcd_t *d, avcd_c64avc_row_fn fn, void *user);
+int avcd_c64avc_rows_repeat(avcd_t *d, uint32_t start, uint32_t count);
+void avcd_c64avc_prepare_reuse(avcd_t *d, uint8_t *map, uint32_t size);
 
 /* which 0: at least 11,760 B, 1: 5,632 B (c64avc.h C64AVC_ROW_SCRATCH_*); 8-byte aligned; NULL if there is none.
  * Only inside an avcd_c64avc_row_fn call. */

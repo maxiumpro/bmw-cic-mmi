@@ -932,6 +932,21 @@ static void on_mirror_session(void *user, int on)
     }
 }
 
+/* Optional independent offer for AirPlay. A missing or invalid override
+ * keeps the original CarPlay limit. Read once, never on the frame path. */
+static int mirror_fps(int inherited)
+{
+    FILE *f = fopen(CPL_MIRROR_FPS_TXT, "r");
+    if (f) {
+        unsigned value;
+        char extra;
+        if (fscanf(f, "%2u %c", &value, &extra) == 1 && !ferror(f) && value >= 5 && value <= 60)
+            inherited = (int)value;
+        fclose(f);
+    }
+    return inherited;
+}
+
 /* Starts the mirroring receiver and fills its two Bonjour services. Returns the number of services (0: none). */
 static int mirror_start(struct session *s, const struct airplay_config *ac, struct cp_mdns_extra extra[2])
 {
@@ -956,7 +971,7 @@ static int mirror_start(struct session *s, const struct airplay_config *ac, stru
      * and 480x1040 in portrait (which the DSP rotates 90 deg CCW to 1040x480), filling full 480px height. */
     mc.width_px = ac->width_px >= 1040 ? 1040 : ac->width_px;
     mc.height_px = 1040;
-    mc.max_fps = ac->max_fps;
+    mc.max_fps = mirror_fps(ac->max_fps);
     g_mirror_live = 0;
     g_mirror_ready = 0;
     g_mirror = ap_mirror_start(&mc, &mcb, s);

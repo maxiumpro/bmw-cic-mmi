@@ -135,6 +135,10 @@ uint32_t c64avc_pic_serial(const c64avc_dec_t *dec);
  * from prev_slot. Call c64avc_take_chg_full() after a picture completes to check if the whole frame is dirty. */
 void c64avc_set_chg_rows(c64avc_dec_t *dec, uint8_t *rows, uint32_t rows_cap, int prev_slot);
 int  c64avc_take_chg_full(c64avc_dec_t *dec, int *out_cur_slot);
+/* Inside row_cb only, for its finalized range. Zero means convert as usual. */
+int c64avc_rows_repeat(const c64avc_dec_t *dec, uint32_t start, uint32_t count);
+/* For the inline row callback. Leave the current picture's map intact across NALs. */
+void c64avc_prepare_reuse(c64avc_dec_t *dec, uint8_t *map, uint32_t size, int prev);
 
 /* Query in-progress picture planes & completed MB rows from inside yield_cb (for early output). */
 int  c64avc_get_early(const c64avc_dec_t *dec, uint8_t **y, uint8_t **uv,

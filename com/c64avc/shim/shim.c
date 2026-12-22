@@ -207,6 +207,7 @@ typedef struct shim_inst {
 #endif
     const yuvpack_stream_t *rgb_m;  /* the stream's colour (range, BT.709 or not) for the output, from the SPS's VUI */
     uint32_t pend_serial;           /* c64avc: the decoder's serial of the picture in pend (rows converted during the decode) */
+    uint8_t changed[RGBOUT_MAX_ROWS / 16u];
     IALG_MemRec mem[SHIM_NUM_MEMTABS];  /* as given to algInit, returned by algFree */
 } shim_inst_t;
 
@@ -743,6 +744,7 @@ static void row_fn(void *user, uint32_t serial, uint32_t y_start, uint32_t width
     a.n_top = n_top;
     a.n_cur = n_cur;
     a.stride = stride;
+    a.repeat = avcd_c64avc_rows_repeat(&s->dec, y_start, n_top + n_cur);
     a.y_top = y_top;
     a.uv_top = uv_top;
     a.y_cur = y_cur;
@@ -788,6 +790,7 @@ static void dec_call(shim_inst_t *s, const uint8_t *buf, uint32_t len, uint32_t 
     avcd_c64avc_set_row_fn(&s->dec, row_fn, s);
     avcd_c64avc_set_lazy_inv(&s->dec, 1);
     rgbout_row_begin(s->rgb_m && !s->dec.display_order && !s->flushing, s->rgb_m);
+    avcd_c64avc_prepare_reuse(&s->dec, rgbout_track_rows() ? s->changed : 0, sizeof(s->changed));
     {
         uint32_t r0 = rgbout_row_ticks();
 #endif
@@ -796,6 +799,11 @@ static void dec_call(shim_inst_t *s, const uint8_t *buf, uint32_t len, uint32_t 
         PY.yield_ticks += rgbout_row_ticks() - r0;      /* the decode times leave it out (it is in rgbout's conv) */
     }
     rgbout_row_end(o, avcd_c64avc_out_serial(&s->dec), o->frame_decoded && o->output_present && o->error_code == 0);
+    /* Only a completed picture can become the next P-skip reference. */
+    if (o->frame_decoded || o->error_code) {
+        s->dec.chg_prev_buf = o->frame_decoded && o->output_present && !o->error_code
+                              ? (int32_t)o->disp_buf_id : -1;
+    }
     /* a picture that waits for the bus: started here too if the transfer before has ended */
     rgbout_pump((uint8_t *)s->mem[MT_L2].base + L2_CODE_SPAN, RGBOUT_IO_BYTES);
 #endif

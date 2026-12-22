@@ -210,6 +210,8 @@ static struct {
     uint32_t w, ht, cfg;
     const uint8_t *src_y, *src_uv;     /* the returned picture */
     uint32_t next_y;           /* rows [0, next_y) are converted */
+    uint32_t committed;        /* serial actually staged, not just decoded */
+    uint32_t reused, cooldown;
     uint32_t conv;             /* htime of its rows' conversion */
     uint32_t ack_n;            /* calls since the pump last asked the host for its ack */
     uint32_t ticks;            /* htime spent converting rows, all pictures (rgbout_row_ticks) */
@@ -287,6 +289,8 @@ static void wait_drop(int counted)
 static void all_dirty(void)
 {
     uint32_t b;
+    RW.committed = 0;
+    RW.cooldown = 0;
     wait_drop(1);
     for (b = 0; b < RGBOUT_BUFS; b++)
         map_all(R.pend[b]);
@@ -1352,15 +1356,19 @@ static void stage_begin(void)
     }
 }
 
-/* frame R.newest changed in the strips sc: the other frames and every buffer lack them now */
-static void stage_apply(const uint32_t *sc)
+/* sc is zero outside groups [q0, q1). A row callback normally supplies only
+ * four groups. Publish them immediately (even if this picture is later
+ * abandoned), without rescanning the entire map for every callback. */
+static void stage_apply(const uint32_t *sc, uint32_t q0, uint32_t q1)
 {
     uint32_t i, q, b;
+    if (q0 >= q1)
+        return;
     for (b = 0; b < RGBOUT_STAGES; b++)
         if (b != R.newest)
-            for (i = 0; i < SW; i++)
+            for (i = (2u * q0) >> 5; i < (2u * q1 + 31u) >> 5; i++)
                 R.stale[b][i] |= sc[i];
-    for (q = 0; q < QUADS; q++)
+    for (q = q0; q < q1; q++)
         if (strip_set(sc, 2u * q) || strip_set(sc, 2u * q + 1u))
             for (b = 0; b < RGBOUT_BUFS; b++)
                 R.pend[b][q >> 5] |= 1u << (q & 31u);
@@ -1379,7 +1387,7 @@ static int stage_refresh(const avcd_out_t *o, const conv_t *c, uint32_t w, uint3
     if (q1 > V.quads)
         V.quads = q1;
     if (V.t == R.newest)
-        stage_apply(sc);
+        stage_apply(sc, q0, q1);
     for (i = 0; i < SW; i++)
         V.sc[i] |= sc[i];
     return e;
@@ -1403,7 +1411,7 @@ static int stage_commit(void)
     memset(R.stale[V.t], 0, sizeof(R.stale[V.t]));
     R.prev = R.newest;
     R.newest = V.t;
-    stage_apply(V.sc);
+    stage_apply(V.sc, 0, V.quads);
     rgbout_stats.stage_alt++;
     R.w_alt++;
     return any != 0u;
@@ -1415,6 +1423,7 @@ static void stage_abandon(void)
     uint32_t s;
     if (!V.open)
         return;
+    RW.committed = 0;
     V.open = 0;
     if (V.t == R.newest || !V.quads)
         return;
@@ -1446,6 +1455,25 @@ void rgbout_row_begin(int on, const yuvpack_stream_t *m)
 }
 
 void rgbout_row_fetch(uint32_t serial) { RW.want = serial; }
+int rgbout_track_rows(void)
+{
+    return RGBOUT_ROW_REUSE && RW.on && RW.committed && !RW.cooldown && R.have && R.cfg_valid &&
+           !R.qdma_off && !R.geo_rot && R.geo_ht == 480u && (R.geo_w == 1280u || R.geo_w == 1040u);
+}
+
+static void row_committed(int rows)
+{
+    /* When less than an eighth of the image could be reused, suspend
+     * tracking briefly. A missing hint always means normal conversion. */
+    if (!rows)
+        RW.cooldown = 0;
+    else if (RW.cooldown)
+        RW.cooldown--;
+    else if (RW.committed && RW.reused < RW.ht / 8u)
+        RW.cooldown = 3;
+    RW.committed = rows ? RW.serial : 0;
+}
+
 uint32_t rgbout_row_ticks(void) { return RW.ticks; }
 
 #define SUM_NE(a, b) ((((a)[0] ^ (b)[0]) | ((a)[1] ^ (b)[1]) | ((a)[2] ^ (b)[2]) | ((a)[3] ^ (b)[3])) != 0u)
@@ -1564,6 +1592,23 @@ tmo:
     return -1;
 }
 
+/* A clean decode hint alone is not enough. The last picture must have
+ * committed with the same colour and geometry. A different staging frame
+ * may be out of date even though the decoded pixels have not changed. */
+static int reuse_rows(const rgbout_rows_t *a, uint32_t end)
+{
+    uint32_t s;
+    if (!a->repeat || !RW.committed || RW.committed + 1u != a->serial ||
+        R.geo_rot || a->width != RW.w || RW.w != R.geo_w || RW.ht != R.geo_ht ||
+        RW.ht != 480u || (RW.w != 1280u && RW.w != 1040u))
+        return 0;
+    if (V.t != R.newest)
+        for (s = a->y_start / 2u; s < end / 2u; s++)
+            if (strip_set(R.stale[V.t], s))
+                return 0;
+    return 1;
+}
+
 void rgbout_rows(const rgbout_rows_t *a)
 {
     uint32_t sc[SW], i, n, y1, q, t0, nchg = 0;
@@ -1576,6 +1621,7 @@ void rgbout_rows(const rgbout_rows_t *a)
         RW.serial = a->serial;
         RW.bad = 1;
         RW.next_y = RW.conv = 0;
+        RW.reused = 0;
         RW.w = R.geo_w;
         RW.ht = R.geo_ht;
         RW.cfg = R.cfg_seq;
@@ -1590,6 +1636,7 @@ void rgbout_rows(const rgbout_rows_t *a)
             !(((uintptr_t)a->scr_main | (uintptr_t)a->scr_ref) & 7u) && a->main_bytes >= 2u * sb &&
             a->ref_bytes >= sb && !conv_setup(&RW.cv, R.fmt_buf, RW.m)) {
             if (RW.kx != RW.cv.x || RW.kl != RW.cv.layout || RW.kw != RW.w) {
+                RW.committed = 0;
                 memset(RW.valid, 0, sizeof(RW.valid));      /* other bytes for the same source: no sum holds */
                 RW.kx = RW.cv.x;
                 RW.kl = RW.cv.layout;
@@ -1613,7 +1660,9 @@ void rgbout_rows(const rgbout_rows_t *a)
             y1 = a->y_start + n < RW.ht ? a->y_start + n : RW.ht;
             n = y1 > a->y_start ? y1 - a->y_start : 0u;     /* (ht is even: whole strips) */
             memset(sc, 0, sizeof(sc));
-            if (n && rows_conv(a, n, sc)) {
+            if (n && reuse_rows(a, y1)) {
+                RW.reused += n;
+            } else if (n && rows_conv(a, n, sc)) {
                 /* a transfer did not land: what this call's strips hold is not known */
                 mark_strips(sc, a->y_start, y1);
                 memset(RW.valid[V.t], 0, sizeof(RW.valid[0]));
@@ -1627,7 +1676,7 @@ void rgbout_rows(const rgbout_rows_t *a)
             if (q > V.quads)
                 V.quads = q;
             if (V.t == R.newest)
-                stage_apply(sc);
+                stage_apply(sc, a->y_start / 4u, q);
             for (i = 0; i < SW; i++)
                 V.sc[i] |= sc[i];
             for (q = a->y_start / 4u; q * 4u < y1; q++)
@@ -2100,6 +2149,7 @@ int rgbout_picture(const avcd_out_t *o, uint8_t *io, uint32_t io_bytes, uint8_t 
     stage_refresh(o, &cv, w, ht, q0, quads, io, scr, scr_bytes);
     RT.on = 0;
     chg = stage_commit();
+    row_committed(rows);
     t_conv = ht_since(t0);
     if (rows)
         t_conv += RW.conv;
@@ -2151,6 +2201,7 @@ int rgbout_picture(const avcd_out_t *o, uint8_t *io, uint32_t io_bytes, uint8_t 
 
 void rgbout_stop(void)
 {
+    RW.committed = RW.cooldown = 0;
     if (R.have && job_stop() > 0)
         write_state0();
     wait_drop(1);

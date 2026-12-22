@@ -247,6 +247,39 @@ void c64avc_set_chg_rows(c64avc_dec_t *dec, uint8_t *rows, uint32_t rows_cap, in
     dec->chg_prev_slot = (int8_t)prev_slot;
 }
 
+void c64avc_prepare_reuse(c64avc_dec_t *dec, uint8_t *map, uint32_t size, int prev)
+{
+    if (dec == NULL || dec->magic != C64AVC_MAGIC)
+        return;
+    if (dec->pic_active) {
+        /* An Annex B call can end one picture and start another. Never
+         * switch the reference or erase the earlier slices half way in. */
+        if (dec->chg_prev_slot != prev)
+            dec->chg_full = 1u;
+        return;
+    }
+    if (map && prev >= 0)
+        memset(map, 0, size);
+    c64avc_set_chg_rows(dec, prev >= 0 ? map : NULL, size, prev);
+}
+
+int c64avc_rows_repeat(const c64avc_dec_t *dec, uint32_t start, uint32_t count)
+{
+    uint32_t i, end;
+    if (!dec || !dec->chg_rows || dec->chg_full || dec->chg_prev_slot < 0 ||
+        !count || start >= C64AVC_MAX_HEIGHT || count > C64AVC_MAX_HEIGHT - start)
+        return 0;
+    /* Include the preceding MB row for the four deferred deblocked rows.
+     * The decoder marks changed MB rows and their neighbours before row_cb. */
+    end = (start + count + 15u) / 16u;
+    if (end > dec->chg_rows_cap)
+        return 0;
+    for (i = start / 16u; i < end; i++)
+        if (dec->chg_rows[i])
+            return 0;
+    return 1;
+}
+
 int c64avc_take_chg_full(c64avc_dec_t *dec, int *out_cur_slot)
 {
     int full = 1;
@@ -1382,7 +1415,18 @@ int c64avc_decode_nal(c64avc_dec_t *dec, const uint8_t *nal, uint32_t nal_len,
                           (int)dec->sh.cabac_init_idc);
         c64avc_cabac_slice_start(dec, pps);
 
-        rc = dec_decode_slice_data(dec, sps, pps, &bs);
+        /* A full-refresh picture has no usable skip hints. Keep the C64x
+         * loop off its per-MB change-check path for the entire slice.
+         * Both decode implementations still set chg_full as usual. */
+        if (dec->chg_rows && (dec->chg_full || dec->sh.slice_type == SLICE_I ||
+                              dec->sh.wp_active || dec->chg_prev_slot < 0)) {
+            uint8_t *saved = dec->chg_rows;
+            dec->chg_rows = NULL;
+            rc = dec_decode_slice_data(dec, sps, pps, &bs);
+            dec->chg_rows = saved;
+        } else {
+            rc = dec_decode_slice_data(dec, sps, pps, &bs);
+        }
         if (rc < 0) {
             dec->pic_active = 0u;
             dec->mbs_decoded = 0u;

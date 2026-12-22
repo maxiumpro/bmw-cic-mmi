@@ -87,6 +87,19 @@ static void row_trampoline(void *user, uint32_t y_start, uint32_t width, const u
     }
 }
 
+void avcd_c64avc_prepare_reuse(avcd_t *d, uint8_t *map, uint32_t size)
+{
+    avcd_c64_ctx_t *ctx = (avcd_c64_ctx_t *)d->obj;
+    if (ctx)
+        c64avc_prepare_reuse(ctx->dec, map, size, d->chg_prev_buf);
+}
+
+int avcd_c64avc_rows_repeat(avcd_t *d, uint32_t start, uint32_t count)
+{
+    avcd_c64_ctx_t *ctx = (avcd_c64_ctx_t *)d->obj;
+    return ctx && c64avc_rows_repeat(ctx->dec, start, count);
+}
+
 void avcd_c64avc_set_row_fn(avcd_t *d, avcd_c64avc_row_fn fn, void *user)
 {
     avcd_c64_ctx_t *ctx;

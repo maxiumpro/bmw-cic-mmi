@@ -73,6 +73,10 @@ enum { RGBOUT_OK = 0, RGBOUT_E_HOSTBLOCK = 1, RGBOUT_E_FMT = 2, RGBOUT_E_GEOMETR
  * of each strip come into L2 by QDMA too, and only a strip that differs from them is written (rgbout.c
  * refresh_qdma); the self-check covers the first read and the first write. */
 #define RGBOUT_QDMA_ROWS   2u
+/* Experimental branch. Build with RGBOUT_ROW_REUSE=0 for target A/B. */
+#ifndef RGBOUT_ROW_REUSE
+#define RGBOUT_ROW_REUSE 1
+#endif
 #define RGBOUT_QDMA_WAIT_MS 5u           /* a strip that has not landed by then: QDMA off for the session */
 #define RGBOUT_QDMA_CHECK_EVERY 128u     /* compare one strip in SDRAM with its L2 source every N QDMA pictures */
 /* The staging frames: SDRAM after the blob record (0x81b002c0..0x81ec0000 is free in the DSP images),
@@ -109,8 +113,10 @@ typedef struct rgbout_rows {
     const uint8_t *y_top, *uv_top, *y_cur, *uv_cur;
     uint8_t *io, *scr_main, *scr_ref;
     uint32_t io_bytes, main_bytes, ref_bytes;
+    int repeat; /* decoder proved these rows unchanged from its previous picture */
 } rgbout_rows_t;
 void rgbout_row_begin(int on, const yuvpack_stream_t *m);
+int rgbout_track_rows(void);
 void rgbout_rows(const rgbout_rows_t *a);
 void rgbout_row_end(const avcd_out_t *o, uint32_t serial, int good);
 void rgbout_row_fetch(uint32_t serial);
